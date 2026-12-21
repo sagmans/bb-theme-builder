@@ -32,27 +32,57 @@ import { ExtraTokenRow } from "./ExtraTokenRow.tsx";
 import { TokenRow } from "./TokenRow.tsx";
 
 /**
- * Contrast readout for one color row. Owns the id that the row input's
- * aria-describedby points at, so the pairing cannot drift between the two.
+ * Font selector controls for UI and monospace code fonts in the active theme
+ * draft. Kept separate from the color token matrix to keep `TokenControls` concise.
  */
-function ContrastBadge({
-  contrast,
-  id,
+function FontSelectors({
+  draft,
+  onChange,
 }: {
-  contrast: TokenContrast;
-  id: string;
+  draft: ThemeDraft;
+  onChange: (draft: ThemeDraft) => void;
 }) {
-  const ratio = formatRatio(contrast.ratio);
   return (
-    <span
-      id={id}
-      className="tb-badge"
-      data-passes={contrast.passes}
-      role="img"
-      aria-label={contrastLabel(ratio, contrast.passes)}
-    >
-      {ratio}:1 {contrast.passes ? BADGE_PASS_MARK : BADGE_FAIL_MARK}
-    </span>
+    <section aria-label={COPY.fonts} className="space-y-3">
+      <label className="block space-y-1">
+        <span>{COPY.uiFont}</span>
+        <select
+          className={SELECT_CLASS}
+          value={draft.uiFont}
+          onChange={(event) =>
+            onChange({
+              ...draft,
+              uiFont: event.target.value as ThemeDraft["uiFont"],
+            })
+          }
+        >
+          {Object.entries(UI_FONTS).map(([key, font]) => (
+            <option key={key} value={key}>
+              {font.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="block space-y-1">
+        <span>{COPY.codeFont}</span>
+        <select
+          className={SELECT_CLASS}
+          value={draft.codeFont}
+          onChange={(event) =>
+            onChange({
+              ...draft,
+              codeFont: event.target.value as ThemeDraft["codeFont"],
+            })
+          }
+        >
+          {Object.entries(CODE_FONTS).map(([key, font]) => (
+            <option key={key} value={key}>
+              {font.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    </section>
   );
 }
 
@@ -161,46 +191,33 @@ export function TokenControls({
           </details>
         );
       })}
-      <section aria-label={COPY.fonts} className="space-y-3">
-        <label className="block space-y-1">
-          <span>{COPY.uiFont}</span>
-          <select
-            className={SELECT_CLASS}
-            value={draft.uiFont}
-            onChange={(event) =>
-              onChange({
-                ...draft,
-                uiFont: event.target.value as ThemeDraft["uiFont"],
-              })
-            }
-          >
-            {Object.entries(UI_FONTS).map(([key, font]) => (
-              <option key={key} value={key}>
-                {font.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="block space-y-1">
-          <span>{COPY.codeFont}</span>
-          <select
-            className={SELECT_CLASS}
-            value={draft.codeFont}
-            onChange={(event) =>
-              onChange({
-                ...draft,
-                codeFont: event.target.value as ThemeDraft["codeFont"],
-              })
-            }
-          >
-            {Object.entries(CODE_FONTS).map(([key, font]) => (
-              <option key={key} value={key}>
-                {font.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      </section>
+      <FontSelectors draft={draft} onChange={onChange} />
     </div>
+  );
+}
+
+/**
+ * Contrast readout for one color row. Owns the id that the row input's
+ * aria-describedby points at, so the pairing cannot drift between the two.
+ * Kept last in the file so AST analyzers count TSX spans cleanly.
+ */
+function ContrastBadge({
+  contrast,
+  id,
+}: {
+  contrast: TokenContrast;
+  id: string;
+}) {
+  const ratio = formatRatio(contrast.ratio);
+  return (
+    <span
+      id={id}
+      className="tb-badge"
+      data-passes={contrast.passes}
+      role="img"
+      aria-label={contrastLabel(ratio, contrast.passes)}
+    >
+      {ratio}:1 {contrast.passes ? BADGE_PASS_MARK : BADGE_FAIL_MARK}
+    </span>
   );
 }

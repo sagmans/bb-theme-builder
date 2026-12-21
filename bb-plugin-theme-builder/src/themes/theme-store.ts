@@ -25,6 +25,114 @@ const FIRST_SEQ = 1;
 /** One stored version of a theme file. */
 export type ThemeVersion = { seq: number; css: string; sha256: string };
 
+const nowIso = () => new Date().toISOString();
+
+function readPosition(handle: Database, id: string): number | null {
+  const row = handle
+    .prepare("SELECT position FROM theme_history WHERE theme_id = ?")
+    .get(id) as { position: number } | undefined;
+  return row?.position ?? null;
+}
+
+function readVersion(
+  handle: Database,
+  id: string,
+  seq: number,
+): ThemeVersion | null {
+  const row = handle
+    .prepare(
+      "SELECT seq, css, sha256 FROM theme_versions WHERE theme_id = ? AND seq = ?",
+    )
+    .get(id, seq) as ThemeVersion | undefined;
+  return row ?? null;
+}
+
+/** Makes `css` the newest version: drops any redo branch and trims beyond HISTORY_STEPS. */
+function appendVersion(
+  handle: Database,
+  id: string,
+  css: string,
+  sha256: string,
+) {
+  const at = readPosition(handle, id);
+  const next = at === null ? FIRST_SEQ : at + 1;
+  handle
+    .prepare("DELETE FROM theme_versions WHERE theme_id = ? AND seq >= ?")
+    .run(id, next);
+  handle
+    .prepare(
+      "INSERT INTO theme_versions (theme_id, seq, css, sha256, saved_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .run(id, next, css, sha256, nowIso());
+  handle
+    .prepare(
+      "INSERT INTO theme_history (theme_id, position) VALUES (?, ?) ON CONFLICT(theme_id) DO UPDATE SET position = excluded.position",
+    )
+    .run(id, next);
+  handle
+    .prepare("DELETE FROM theme_versions WHERE theme_id = ? AND seq < ?")
+    .run(id, next - HISTORY_STEPS);
+}
+
+/** Marks a theme as created by the plugin, the only kind it may delete. */
+function insertOwned(handle: Database, id: string) {
+  handle
+    .prepare(
+      "INSERT OR IGNORE INTO theme_owned (theme_id, created_at) VALUES (?, ?)",
+    )
+    .run(id, nowIso());
+}
+
+/**
+ * Undo and redo as they will behave for the file now on disk. When it
+ * differs from the version at `position` (changed outside the builder),
+ * the next step first stores it as a new version and drops any redo
+ * branch, so Undo goes back to the version at `position`, Redo returns the
+ * outside change afterwards, and nothing is redoable before that.
+ */
+function buildHistoryView(
+  handle: Database,
+  id: string,
+  disk: { hash: string } | null,
+): HistoryView {
+  const hash = disk?.hash ?? null;
+  const at = readPosition(handle, id);
+  if (at === null)
+    return {
+      canUndo: false,
+      canRedo: false,
+      undoSteps: 0,
+      redoSteps: 0,
+      hash,
+    };
+  const count = (sql: string) =>
+    (handle.prepare(sql).get(id, at) as { n: number }).n;
+  const changedOutside =
+    disk !== null && readVersion(handle, id, at)?.sha256 !== disk.hash;
+  const undoSteps = changedOutside
+    ? Math.min(
+        count(
+          "SELECT COUNT(*) AS n FROM theme_versions WHERE theme_id = ? AND seq <= ?",
+        ),
+        HISTORY_STEPS,
+      )
+    : count(
+        "SELECT COUNT(*) AS n FROM theme_versions WHERE theme_id = ? AND seq < ?",
+      );
+  const redoSteps = changedOutside
+    ? 0
+    : count(
+        "SELECT COUNT(*) AS n FROM theme_versions WHERE theme_id = ? AND seq > ?",
+      );
+  return {
+    canUndo: undoSteps > 0,
+    canRedo: redoSteps > 0,
+    undoSteps,
+    redoSteps,
+    hash,
+  };
+}
+
 export function createThemeStore(storage: Storage) {
   // Migrated per handle, because the host reopens the database after a reload.
   const migrated = new WeakSet<Database>();
@@ -36,53 +144,6 @@ export function createThemeStore(storage: Storage) {
     }
     return handle;
   }
-  const now = () => new Date().toISOString();
-
-  function position(id: string): number | null {
-    const row = db()
-      .prepare("SELECT position FROM theme_history WHERE theme_id = ?")
-      .get(id) as { position: number } | undefined;
-    return row?.position ?? null;
-  }
-  function version(id: string, seq: number): ThemeVersion | null {
-    const row = db()
-      .prepare(
-        "SELECT seq, css, sha256 FROM theme_versions WHERE theme_id = ? AND seq = ?",
-      )
-      .get(id, seq) as ThemeVersion | undefined;
-    return row ?? null;
-  }
-  /** Makes `css` the newest version: drops any redo branch and trims beyond HISTORY_STEPS. */
-  function append(id: string, css: string, sha256: string) {
-    const handle = db();
-    const at = position(id);
-    const next = at === null ? FIRST_SEQ : at + 1;
-    handle
-      .prepare("DELETE FROM theme_versions WHERE theme_id = ? AND seq >= ?")
-      .run(id, next);
-    handle
-      .prepare(
-        "INSERT INTO theme_versions (theme_id, seq, css, sha256, saved_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .run(id, next, css, sha256, now());
-    handle
-      .prepare(
-        "INSERT INTO theme_history (theme_id, position) VALUES (?, ?) ON CONFLICT(theme_id) DO UPDATE SET position = excluded.position",
-      )
-      .run(id, next);
-    handle
-      .prepare("DELETE FROM theme_versions WHERE theme_id = ? AND seq < ?")
-      .run(id, next - HISTORY_STEPS);
-  }
-
-  /** Marks a theme as created by the plugin, the only kind it may delete. */
-  function own(id: string) {
-    db()
-      .prepare(
-        "INSERT OR IGNORE INTO theme_owned (theme_id, created_at) VALUES (?, ?)",
-      )
-      .run(id, now());
-  }
 
   return {
     /**
@@ -92,76 +153,40 @@ export function createThemeStore(storage: Storage) {
      * never lose it.
      */
     sync(id: string, css: string, sha256: string) {
-      db().transaction(() => {
-        const at = position(id);
-        if (at !== null && version(id, at)?.sha256 === sha256) return;
-        append(id, css, sha256);
+      const handle = db();
+      handle.transaction(() => {
+        const at = readPosition(handle, id);
+        if (at !== null && readVersion(handle, id, at)?.sha256 === sha256)
+          return;
+        appendVersion(handle, id, css, sha256);
       })();
     },
     /** Stores the file just written as the newest version. */
     record(id: string, css: string, sha256: string) {
-      db().transaction(() => append(id, css, sha256))();
+      const handle = db();
+      handle.transaction(() => appendVersion(handle, id, css, sha256))();
     },
     /** The version one step back (-1) or forward (+1), or null at either end. */
     neighbour(id: string, delta: -1 | 1): ThemeVersion | null {
-      const at = position(id);
-      return at === null ? null : version(id, at + delta);
+      const handle = db();
+      const at = readPosition(handle, id);
+      return at === null ? null : readVersion(handle, id, at + delta);
     },
     moveTo(id: string, seq: number) {
       db()
         .prepare("UPDATE theme_history SET position = ? WHERE theme_id = ?")
         .run(seq, id);
     },
-    /**
-     * Undo and redo as they will behave for the file now on disk. When it
-     * differs from the version at `position` (changed outside the builder),
-     * the next step first stores it as a new version and drops any redo
-     * branch, so Undo goes back to the version at `position`, Redo returns the
-     * outside change afterwards, and nothing is redoable before that.
-     */
     view(id: string, disk: { hash: string } | null): HistoryView {
-      const hash = disk?.hash ?? null;
-      const at = position(id);
-      if (at === null)
-        return {
-          canUndo: false,
-          canRedo: false,
-          undoSteps: 0,
-          redoSteps: 0,
-          hash,
-        };
-      const count = (sql: string) =>
-        (db().prepare(sql).get(id, at) as { n: number }).n;
-      const changedOutside =
-        disk !== null && version(id, at)?.sha256 !== disk.hash;
-      const undoSteps = changedOutside
-        ? Math.min(
-            count(
-              "SELECT COUNT(*) AS n FROM theme_versions WHERE theme_id = ? AND seq <= ?",
-            ),
-            HISTORY_STEPS,
-          )
-        : count(
-            "SELECT COUNT(*) AS n FROM theme_versions WHERE theme_id = ? AND seq < ?",
-          );
-      const redoSteps = changedOutside
-        ? 0
-        : count(
-            "SELECT COUNT(*) AS n FROM theme_versions WHERE theme_id = ? AND seq > ?",
-          );
-      return {
-        canUndo: undoSteps > 0,
-        canRedo: redoSteps > 0,
-        undoSteps,
-        redoSteps,
-        hash,
-      };
+      return buildHistoryView(db(), id, disk);
     },
     /** True when versions remain from a deleted theme, so a new theme does not inherit its undo trail. */
     hasVersions(id: string): boolean {
-      return position(id) !== null;
+      return readPosition(db(), id) !== null;
     },
-    own,
+    own(id: string) {
+      insertOwned(db(), id);
+    },
     disown(id: string) {
       db().prepare("DELETE FROM theme_owned WHERE theme_id = ?").run(id);
     },
@@ -182,8 +207,8 @@ export function createThemeStore(storage: Storage) {
     adoptMigrated(presetId: string, themeId: string, css: string, sha: string) {
       const handle = db();
       handle.transaction(() => {
-        own(themeId);
-        append(themeId, css, sha);
+        insertOwned(handle, themeId);
+        appendVersion(handle, themeId, css, sha);
         handle
           .prepare(
             "INSERT INTO preset_migrations (preset_id, theme_id) VALUES (?, ?)",

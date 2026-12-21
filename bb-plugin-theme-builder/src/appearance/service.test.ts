@@ -91,6 +91,23 @@ async function fixture() {
   };
 }
 
+async function restoreActiveTheme(
+  f: Awaited<ReturnType<typeof fixture>>,
+): Promise<void> {
+  const active = await f.service.get();
+  assert.equal(active.restoreAvailable, true);
+  assert.ok(active.operationId);
+  assert.equal(
+    (
+      await f.service.restore({
+        operationId: active.operationId,
+        observedFingerprint: active.fingerprint,
+      })
+    ).kind,
+    "restored",
+  );
+}
+
 test("selects an existing theme, preserves favicon, restores once, and refuses a stale observation", async () => {
   const f = await fixture();
   try {
@@ -105,18 +122,7 @@ test("selects an existing theme, preserves favicon, restores once, and refuses a
     assert.equal(f.current().themeId, f.themeId);
     assert.equal(f.current().customCss, THEME_CSS);
     assert.equal((await f.service.select(input)).kind, "conflict");
-    const active = await f.service.get();
-    assert.equal(active.restoreAvailable, true);
-    assert.ok(active.operationId);
-    assert.equal(
-      (
-        await f.service.restore({
-          operationId: active.operationId,
-          observedFingerprint: active.fingerprint,
-        })
-      ).kind,
-      "restored",
-    );
+    await restoreActiveTheme(f);
     assert.equal(f.current().themeId, "default");
     assert.equal((await f.service.get()).restoreAvailable, false);
   } finally {
@@ -157,18 +163,7 @@ test("restore preserves a newer favicon after refreshing the observation", async
       observedFingerprint: (await f.service.get()).fingerprint,
     });
     f.changeFavicon();
-    const active = await f.service.get();
-    assert.equal(active.restoreAvailable, true);
-    assert.ok(active.operationId);
-    assert.equal(
-      (
-        await f.service.restore({
-          operationId: active.operationId,
-          observedFingerprint: active.fingerprint,
-        })
-      ).kind,
-      "restored",
-    );
+    await restoreActiveTheme(f);
     assert.equal(f.current().faviconColor, "green");
   } finally {
     await f.cleanup();

@@ -52,6 +52,51 @@ function historyHint(source: Source, history: HistoryView | null) {
   return null;
 }
 
+function ThemePickerNotes({
+  source,
+  history,
+  hint,
+  busy,
+  onReload,
+}: {
+  source: Source;
+  history: HistoryView | null;
+  hint: string | null;
+  busy: boolean;
+  onReload: () => void;
+}) {
+  return (
+    <>
+      {hint !== null && (
+        <p id={HINT_ID} className="tb-hint">
+          {hint}
+        </p>
+      )}
+      {(source.kind === "builtin" || source.kind === "plugin") && (
+        <p className="tb-hint">{COPY.builtInNote}</p>
+      )}
+      {source.kind === "unsupported" && (
+        <p className="tb-hint">{COPY.unsupportedNote}</p>
+      )}
+      {source.scopedOverrides && <p className="tb-hint">{COPY.scopedNote}</p>}
+      {changedOutside(source, history) && (
+        <p role="status" className="tb-hint tb-picker-changed">
+          <span>{COPY.changedOutside}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={onReload}
+          >
+            {COPY.reloadTheme}
+          </Button>
+        </p>
+      )}
+    </>
+  );
+}
+
 /**
  * Every bb theme in one dropdown at the top of the page, with Undo and Redo
  * of the open theme's saved versions beside it. Picking a theme opens an
@@ -131,32 +176,13 @@ export function ThemePicker({
           </Button>
         </fieldset>
       </div>
-      {hint !== null && (
-        <p id={HINT_ID} className="tb-hint">
-          {hint}
-        </p>
-      )}
-      {(source.kind === "builtin" || source.kind === "plugin") && (
-        <p className="tb-hint">{COPY.builtInNote}</p>
-      )}
-      {source.kind === "unsupported" && (
-        <p className="tb-hint">{COPY.unsupportedNote}</p>
-      )}
-      {source.scopedOverrides && <p className="tb-hint">{COPY.scopedNote}</p>}
-      {changedOutside(source, history) && (
-        <p role="status" className="tb-hint tb-picker-changed">
-          <span>{COPY.changedOutside}</span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={busy}
-            onClick={onReload}
-          >
-            {COPY.reloadTheme}
-          </Button>
-        </p>
-      )}
+      <ThemePickerNotes
+        source={source}
+        history={history}
+        hint={hint}
+        busy={busy}
+        onReload={onReload}
+      />
     </section>
   );
 }

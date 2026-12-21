@@ -9,6 +9,101 @@ import { COPY } from "./copy.ts";
 import { KEY_ENTER } from "./keys.ts";
 
 /**
+ * Scrollable conversation transcript between the user and the theme agent, with
+ * per-reply checkpoint buttons. Kept separate from the composer so each view
+ * component stays below the complexity threshold.
+ */
+function ConversationTranscript({
+  turns,
+  busy,
+  onCheckpoint,
+}: {
+  turns: Extract<ChatState, { kind: "open" }>["turns"];
+  busy: boolean;
+  onCheckpoint: (index: number) => void;
+}) {
+  return (
+    <div
+      role="log"
+      aria-live="polite"
+      aria-label={COPY.aiTranscriptLabel}
+      className="tb-transcript"
+    >
+      {turns.map((turn, index) => (
+        <div
+          key={`${turn.at}-${turn.role}-${index}`}
+          className="tb-turn"
+          data-role={turn.role}
+        >
+          <div className="tb-turn-role">
+            {turn.role === "user" ? COPY.aiYou : COPY.aiAgent}
+          </div>
+          <p className="tb-turn-text">{turn.text}</p>
+          {turn.role === "agent" && turn.palette !== null && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => onCheckpoint(index)}
+            >
+              {COPY.aiUseVersion}
+            </Button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Action row beneath the follow-up message box (`Send`, optional `Stop`, and `New chat`). */
+function AiConversationActions({
+  running,
+  sendDisabled,
+  invalidId,
+  valid,
+  onSend,
+  onStop,
+  onNewChat,
+}: {
+  running: boolean;
+  sendDisabled: boolean;
+  invalidId: string;
+  valid: boolean;
+  onSend: () => void;
+  onStop: () => void;
+  onNewChat: () => void;
+}) {
+  return (
+    <>
+      <div className="tb-roll-actions">
+        <Button
+          type="button"
+          disabled={sendDisabled}
+          aria-describedby={valid ? undefined : invalidId}
+          onClick={onSend}
+        >
+          {COPY.aiSend}
+        </Button>
+        {running && (
+          <Button type="button" variant="outline" onClick={onStop}>
+            {COPY.aiStop}
+          </Button>
+        )}
+        <Button type="button" variant="outline" onClick={onNewChat}>
+          {COPY.aiNewChat}
+        </Button>
+      </div>
+      {!valid && (
+        <p id={invalidId} className="tb-hint tb-field-error">
+          {COPY.aiFixColours}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
  * Open-chat view: transcript, message box, Send, Stop while running, and New
  * chat. Turn text is untrusted model output, so it is rendered only as plain
  * React text.
@@ -57,36 +152,11 @@ export function AiConversation({
 
   return (
     <>
-      <div
-        role="log"
-        aria-live="polite"
-        aria-label={COPY.aiTranscriptLabel}
-        className="tb-transcript"
-      >
-        {state.turns.map((turn, index) => (
-          <div
-            key={`${turn.at}-${turn.role}-${index}`}
-            className="tb-turn"
-            data-role={turn.role}
-          >
-            <div className="tb-turn-role">
-              {turn.role === "user" ? COPY.aiYou : COPY.aiAgent}
-            </div>
-            <p className="tb-turn-text">{turn.text}</p>
-            {turn.role === "agent" && turn.palette !== null && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => chat.checkpoint(index)}
-              >
-                {COPY.aiUseVersion}
-              </Button>
-            )}
-          </div>
-        ))}
-      </div>
+      <ConversationTranscript
+        turns={state.turns}
+        busy={busy}
+        onCheckpoint={chat.checkpoint}
+      />
       {running && (
         <p role="status" className="tb-hint">
           {COPY.aiWorking}
@@ -114,33 +184,15 @@ export function AiConversation({
           }
         }}
       />
-      <div className="tb-roll-actions">
-        <Button
-          type="button"
-          disabled={blocked || message.trim() === ""}
-          aria-describedby={valid ? undefined : invalidId}
-          onClick={() => void send()}
-        >
-          {COPY.aiSend}
-        </Button>
-        {running && (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => void chat.stop()}
-          >
-            {COPY.aiStop}
-          </Button>
-        )}
-        <Button type="button" variant="outline" onClick={() => void newChat()}>
-          {COPY.aiNewChat}
-        </Button>
-      </div>
-      {!valid && (
-        <p id={invalidId} className="tb-hint tb-field-error">
-          {COPY.aiFixColours}
-        </p>
-      )}
+      <AiConversationActions
+        running={running}
+        sendDisabled={blocked || message.trim() === ""}
+        invalidId={invalidId}
+        valid={valid}
+        onSend={() => void send()}
+        onStop={() => void chat.stop()}
+        onNewChat={() => void newChat()}
+      />
     </>
   );
 }

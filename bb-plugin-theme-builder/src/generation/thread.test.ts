@@ -123,10 +123,10 @@ test("rejects forged model choices before spawning a thread", async () => {
   }
 });
 
-test("cancellation during spawn stops and archives the late-created thread", async () => {
+function createAbortedSpawnHost(stopImpl: () => Promise<unknown>) {
   const controller = new AbortController();
   const thread = makeThreadResponse({ status: "active" });
-  const { bb, harness } = createFakePluginHost({
+  const host = createFakePluginHost({
     sdk: {
       providers: { models: async () => CATALOG },
       projects: { list: async () => [PERSONAL_PROJECT] },
@@ -135,11 +135,18 @@ test("cancellation during spawn stops and archives the late-created thread", asy
           controller.abort();
           return thread;
         },
-        stop: async () => ({ ok: true }),
+        stop: stopImpl,
         archive: async () => ({ archived: 1 }),
       },
     },
   });
+  return { controller, ...host };
+}
+
+test("cancellation during spawn stops and archives the late-created thread", async () => {
+  const { bb, harness, controller } = createAbortedSpawnHost(async () => ({
+    ok: true,
+  }));
   try {
     await assert.rejects(
       spawnChatThread(bb, { selection: SELECTION }, PROMPT, controller.signal),
@@ -179,23 +186,8 @@ test("model discovery falls through empty and failed providers to a usable selec
 });
 
 test("a failed stop does not skip archiving the chat thread", async () => {
-  const controller = new AbortController();
-  const thread = makeThreadResponse({ status: "active" });
-  const { bb, harness } = createFakePluginHost({
-    sdk: {
-      providers: { models: async () => CATALOG },
-      projects: { list: async () => [PERSONAL_PROJECT] },
-      threads: {
-        spawn: async () => {
-          controller.abort();
-          return thread;
-        },
-        stop: async () => {
-          throw new Error("already stopped");
-        },
-        archive: async () => ({ archived: 1 }),
-      },
-    },
+  const { bb, harness, controller } = createAbortedSpawnHost(async () => {
+    throw new Error("already stopped");
   });
   try {
     await assert.rejects(

@@ -4,9 +4,7 @@ import {
   CHAT_ENDED_MESSAGE,
   type ChatState,
   type ChatTurn,
-  chatMessageSchema,
   type GeneratedPalette,
-  type GenerationSelection,
   PING_INTERVAL_MS,
   POLL_INTERVAL_MS,
 } from "../generation/contract.ts";
@@ -14,12 +12,11 @@ import { describeError } from "../shared/describe-error.ts";
 import { paletteOf, samePalette } from "../theme/schema.ts";
 import type { ThemeDraft } from "../theme/tokens.ts";
 import type { rpcContract } from "../themes/contract.ts";
+import { applyAgentPalette, useChatActions } from "./chat-actions.ts";
 import { LOG_PREFIX } from "./log.ts";
 import { useEditorField } from "./store.ts";
 
 const NO_CHAT: ChatState = { kind: "none" };
-const EMPTY_MESSAGE = "Write a message before sending.";
-const NO_SESSION_MESSAGE = "There is no open conversation.";
 
 /** Carries the failed operation, session, and cause so a log line explains itself; never includes prompt text. */
 export class ChatError extends Error {
@@ -31,18 +28,6 @@ export class ChatError extends Error {
     this.operation = operation;
     this.sessionId = sessionId;
   }
-}
-
-/** The palette a user or agent turn would leave in the draft; fonts and name are never part of a checkpoint. */
-export function applyAgentPalette(
-  draft: ThemeDraft,
-  palette: GeneratedPalette,
-): ThemeDraft {
-  return {
-    ...draft,
-    light: structuredClone(palette.light),
-    dark: structuredClone(palette.dark),
-  };
 }
 
 /** Identity of the newest turn already shown; `at` plus role, because the server drops old turns at the cap and an index or count would then drift. */
@@ -78,23 +63,6 @@ export function latestUnseenAgentPalette(
   return null;
 }
 
-/** Null when the turn is missing or holds no palette, so a stale button cannot blank the draft. */
-export function checkpointPalette(
-  state: ChatState,
-  turnIndex: number,
-): GeneratedPalette | null {
-  return state.kind === "open"
-    ? (state.turns[turnIndex]?.palette ?? null)
-    : null;
-}
-
-/** First chat message; palette and request id are added by the hook. */
-export type ChatStartRequest = {
-  selection: GenerationSelection;
-  accent: string | null;
-  description: string | null;
-};
-
 /** Fallback for send/stop, which fail with one fixed message on an ended session; ping reports liveness as a typed result instead. */
 export function isSessionGone(cause: unknown): boolean {
   return describeError(cause).includes(CHAT_ENDED_MESSAGE);
@@ -117,106 +85,36 @@ export function nextSeen(previous: Seen, next: ChatState): Seen {
 /** What `useChat` returns; the page holds one and hands it to the AI tab so the session outlives tab switches. */
 export type Chat = ReturnType<typeof useChat>;
 
+type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
+
 /**
- * One agent conversation that refines the draft. The server owns the session,
- * so the page only mirrors it, polls while a turn runs, and keeps it alive.
+ * Polling, heartbeat, and initial hydration effects for `useChat`. Kept apart
+ * from action callbacks so each hook stays concise and readable.
  */
-export function useChat() {
-  const rpc = useRpc<typeof rpcContract>();
-  const [draft, setDraft] = useEditorField("draft");
-  const [state, setState] = useState<ChatState>(NO_CHAT);
-  const [error, setError] = useState<string | null>(null);
-  // False until the first chatGet settles, so the page never shows a start form for a chat that exists but has not been fetched yet.
-  const [loaded, setLoaded] = useState(false);
-  // Held here, not in the tab, so remounting the tab mid-start cannot allow a second chatStart.
-  const [starting, setStarting] = useState(false);
-  // Turns already reflected in the draft, per session, so a poll never re-applies an old reply over later hand edits.
-  const seen = useRef<Seen>({ sessionId: "", mark: null });
-  // Tickets order calls by when they were issued; an older answer arriving late must not undo a newer one.
-  const issued = useRef(0);
-  const applied = useRef(0);
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
-  // The palette last sent to the agent: a reply is applied only while the draft still equals it, so hand edits or another opened theme made during the turn are never overwritten.
-  const sentPalette = useRef<GeneratedPalette | null>(null);
-  // Set when a reply was kept back to protect such edits, so the page can tell the user where to find it.
-  const [held, setHeld] = useState(false);
-  const sessionId = state.kind === "open" ? state.sessionId : null;
-  const running = state.kind === "open" && state.running;
-
-  const adopt = useCallback(
-    (ticket: number, next: ChatState, replay: boolean) => {
-      if (ticket < applied.current) return;
-      applied.current = ticket;
-      // A closed or different session ends the held state, because the reply it refers to is no longer on offer. Checked first so a reply held below for a new session is not cleared in the same call.
-      if (next.kind === "none" || next.sessionId !== seen.current.sessionId) {
-        setHeld(false);
-        if (next.kind === "none") sentPalette.current = null;
-      }
-      if (next.kind === "open") {
-        const known =
-          seen.current.sessionId === next.sessionId ? seen.current.mark : null;
-        const palette = latestUnseenAgentPalette(
-          next.turns,
-          replay ? known : lastMark(next.turns),
-        );
-        if (palette !== null) {
-          const sent = sentPalette.current;
-          // No record means the page reloaded mid-turn: the restored draft is the one that was sent and the window is a single turn, so applying is safe.
-          if (sent === null || samePalette(draftRef.current, sent)) {
-            draftRef.current = applyAgentPalette(draftRef.current, palette);
-            // The draft now equals this reply, so a later reply in the same turn is compared against it rather than the stale sent palette.
-            sentPalette.current = paletteOf(draftRef.current);
-            setDraft((value) => applyAgentPalette(value, palette));
-            // An applied reply replaced the draft, so an earlier "edits are kept" notice would now be false.
-            setHeld(false);
-          } else {
-            setHeld(true);
-          }
-        }
-      }
-      seen.current = nextSeen(seen.current, next);
-      setState(next);
-    },
-    [setDraft],
-  );
-
-  // One boundary for every chat failure: log once with identifiers, show the cause, and close a chat the server ended.
-  const fail = useCallback(
-    (ticket: number, operation: string, id: string | null, cause: unknown) => {
-      // A failure that finished after a newer answer was applied describes a state the page already left.
-      if (ticket < applied.current) return;
-      const failure = new ChatError(operation, id, cause);
-      console.warn(`${LOG_PREFIX} chat operation failed`, {
-        operation: failure.operation,
-        sessionId: failure.sessionId,
-        cause: describeError(cause),
-      });
-      setError(describeError(cause));
-      if (isSessionGone(cause)) adopt(ticket, NO_CHAT, true);
-    },
-    [adopt],
-  );
-
-  const guarded = useCallback(
-    async (
-      operation: string,
-      id: string | null,
-      call: () => Promise<ChatState>,
-    ): Promise<boolean> => {
-      const ticket = ++issued.current;
-      setError(null);
-      try {
-        adopt(ticket, await call(), true);
-        return true;
-      } catch (cause) {
-        fail(ticket, operation, id, cause);
-        return false;
-      }
-    },
-    [adopt, fail],
-  );
-
+function useChatEffects({
+  rpc,
+  running,
+  sessionId,
+  issued,
+  seen,
+  adopt,
+  fail,
+  setLoaded,
+}: {
+  rpc: Rpc;
+  running: boolean;
+  sessionId: string | null;
+  issued: { current: number };
+  seen: { current: Seen };
+  adopt: (ticket: number, next: ChatState, replay: boolean) => void;
+  fail: (
+    ticket: number,
+    operation: string,
+    id: string | null,
+    cause: unknown,
+  ) => void;
+  setLoaded: (value: boolean) => void;
+}) {
   // A reload mid-conversation reattaches to the server session; its history is shown but never replayed into the draft.
   useEffect(() => {
     let active = true;
@@ -236,7 +134,7 @@ export function useChat() {
     return () => {
       active = false;
     };
-  }, [rpc, adopt, fail]);
+  }, [rpc, issued, adopt, fail, setLoaded]);
 
   // Chained timeouts rather than an interval so a slow poll can never overlap the next one.
   useEffect(() => {
@@ -260,7 +158,7 @@ export function useChat() {
       active = false;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [rpc, adopt, fail, running, sessionId]);
+  }, [rpc, issued, adopt, fail, running, sessionId]);
 
   // Without pings the server treats the page as closed and ends the session to avoid an orphan agent thread.
   useEffect(() => {
@@ -277,83 +175,179 @@ export function useChat() {
       );
     }, PING_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [rpc, fail, sessionId]);
+  }, [rpc, issued, seen, adopt, fail, sessionId]);
+}
 
-  const start = useCallback(
-    async (input: ChatStartRequest) => {
-      setStarting(true);
-      setHeld(false);
-      const palette = paletteOf(draftRef.current);
-      sentPalette.current = structuredClone(palette);
-      try {
-        return await guarded("start", null, () =>
-          rpc.call("chatStart", {
-            requestId: crypto.randomUUID(),
-            selection: input.selection,
-            accent: input.accent,
-            description: input.description,
-            palette,
-          }),
-        );
-      } finally {
-        setStarting(false);
-      }
-    },
-    [rpc, guarded],
+function applyReceivedPalette(
+  next: Extract<ChatState, { kind: "open" }>,
+  seen: { current: Seen },
+  sentPalette: { current: GeneratedPalette | null },
+  draftRef: { current: ThemeDraft },
+  setDraft: ReturnType<typeof useEditorField<"draft">>[1],
+  setHeld: (held: boolean) => void,
+  replay: boolean,
+) {
+  const known =
+    seen.current.sessionId === next.sessionId ? seen.current.mark : null;
+  const palette = latestUnseenAgentPalette(
+    next.turns,
+    replay ? known : lastMark(next.turns),
   );
-  const send = useCallback(
-    (text: string) => {
-      const message = chatMessageSchema.safeParse(text);
-      if (!message.success || sessionId === null) {
-        setError(sessionId === null ? NO_SESSION_MESSAGE : EMPTY_MESSAGE);
-        return Promise.resolve(false);
-      }
-      setHeld(false);
-      // The current palette always travels so the server can tell whether hand edits need a note to the agent.
-      const palette = paletteOf(draftRef.current);
-      sentPalette.current = structuredClone(palette);
-      return guarded("send", sessionId, () =>
-        rpc.call("chatSend", {
-          sessionId,
-          requestId: crypto.randomUUID(),
-          text: message.data,
-          palette,
-        }),
-      );
-    },
-    [rpc, guarded, sessionId],
-  );
-  const stop = useCallback(() => {
-    if (sessionId === null) return Promise.resolve(false);
-    return guarded("stop", sessionId, () =>
-      rpc.call("chatStop", { sessionId }),
-    );
-  }, [rpc, guarded, sessionId]);
-  const end = useCallback(() => {
-    if (sessionId === null) return Promise.resolve(false);
+  if (palette === null) return;
+  const sent = sentPalette.current;
+  if (sent === null || samePalette(draftRef.current, sent)) {
+    draftRef.current = applyAgentPalette(draftRef.current, palette);
+    sentPalette.current = paletteOf(draftRef.current);
+    setDraft((value) => applyAgentPalette(value, palette));
     setHeld(false);
-    return guarded("end", sessionId, () => rpc.call("chatEnd", { sessionId }));
-  }, [rpc, guarded, sessionId]);
-  const checkpoint = useCallback(
-    (turnIndex: number) => {
-      const palette = checkpointPalette(state, turnIndex);
-      if (palette === null) return;
-      setHeld(false);
-      setDraft((value) => applyAgentPalette(value, palette));
+  } else {
+    setHeld(true);
+  }
+}
+
+type ChatGuardsDeps = {
+  issued: { current: number };
+  applied: { current: number };
+  seen: { current: Seen };
+  sentPalette: { current: GeneratedPalette | null };
+  draftRef: { current: ThemeDraft };
+  setDraft: ReturnType<typeof useEditorField<"draft">>[1];
+  setHeld: (value: boolean) => void;
+  setState: (value: ChatState) => void;
+  setError: (value: string | null) => void;
+};
+
+function useChatGuards(deps: ChatGuardsDeps) {
+  const {
+    issued,
+    applied,
+    seen,
+    sentPalette,
+    draftRef,
+    setDraft,
+    setHeld,
+    setState,
+    setError,
+  } = deps;
+
+  const adopt = useCallback(
+    (ticket: number, next: ChatState, replay: boolean) => {
+      if (ticket < applied.current) return;
+      applied.current = ticket;
+      if (next.kind === "none" || next.sessionId !== seen.current.sessionId) {
+        setHeld(false);
+        if (next.kind === "none") sentPalette.current = null;
+      }
+      if (next.kind === "open") {
+        applyReceivedPalette(
+          next,
+          seen,
+          sentPalette,
+          draftRef,
+          setDraft,
+          setHeld,
+          replay,
+        );
+      }
+      seen.current = nextSeen(seen.current, next);
+      setState(next);
     },
-    [state, setDraft],
+    [applied, seen, sentPalette, draftRef, setDraft, setHeld, setState],
   );
 
-  return {
+  const fail = useCallback(
+    (ticket: number, operation: string, id: string | null, cause: unknown) => {
+      if (ticket < applied.current) return;
+      const failure = new ChatError(operation, id, cause);
+      console.warn(`${LOG_PREFIX} chat operation failed`, {
+        operation: failure.operation,
+        sessionId: failure.sessionId,
+        cause: describeError(cause),
+      });
+      setError(describeError(cause));
+      if (isSessionGone(cause)) adopt(ticket, NO_CHAT, true);
+    },
+    [applied, setError, adopt],
+  );
+
+  const guarded = useCallback(
+    async (
+      operation: string,
+      id: string | null,
+      call: () => Promise<ChatState>,
+    ): Promise<boolean> => {
+      const ticket = ++issued.current;
+      setError(null);
+      try {
+        adopt(ticket, await call(), true);
+        return true;
+      } catch (cause) {
+        fail(ticket, operation, id, cause);
+        return false;
+      }
+    },
+    [issued, setError, adopt, fail],
+  );
+
+  return { adopt, fail, guarded };
+}
+
+/**
+ * One agent conversation that refines the draft. The server owns the session,
+ * so the page only mirrors it, polls while a turn runs, and keeps it alive.
+ */
+export function useChat() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [draft, setDraft] = useEditorField("draft");
+  const [state, setState] = useState<ChatState>(NO_CHAT);
+  const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const seen = useRef<Seen>({ sessionId: "", mark: null });
+  const issued = useRef(0);
+  const applied = useRef(0);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const sentPalette = useRef<GeneratedPalette | null>(null);
+  const [held, setHeld] = useState(false);
+  const sessionId = state.kind === "open" ? state.sessionId : null;
+  const running = state.kind === "open" && state.running;
+
+  const { adopt, fail, guarded } = useChatGuards({
+    issued,
+    applied,
+    seen,
+    sentPalette,
+    draftRef,
+    setDraft,
+    setHeld,
+    setState,
+    setError,
+  });
+
+  useChatEffects({
+    rpc,
+    running,
+    sessionId,
+    issued,
+    seen,
+    adopt,
+    fail,
+    setLoaded,
+  });
+
+  const actions = useChatActions({
+    rpc,
+    guarded,
+    sessionId,
     state,
-    error,
-    loaded,
-    starting,
-    held,
-    start,
-    send,
-    stop,
-    end,
-    checkpoint,
-  };
+    draftRef,
+    sentPalette,
+    setDraft,
+    setStarting,
+    setHeld,
+    setError,
+  });
+
+  return { state, error, loaded, starting, held, ...actions };
 }

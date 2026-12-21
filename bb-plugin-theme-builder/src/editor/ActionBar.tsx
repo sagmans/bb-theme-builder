@@ -5,7 +5,7 @@ import type { AppearanceView } from "../themes/contract.ts";
 import { COPY } from "./copy.ts";
 import { type MenuItem, MoreMenu } from "./MoreMenu.tsx";
 import { NameForm } from "./NameForm.tsx";
-import type { ExportFormat } from "./state.ts";
+import type { ExportFormat } from "./state-actions.ts";
 import type { SourceKind } from "./store.ts";
 
 export type ActionBarProps = {
